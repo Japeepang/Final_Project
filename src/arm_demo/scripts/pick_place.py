@@ -46,11 +46,23 @@ class Panda:
 PANS = (-40, 40)  # Station directions in degrees.
 
 
-def trajectory(seconds, robot):
+def station_angles(count):
+    # Leave room between platforms and keep Panda joint 7 below 166 degrees.
+    return np.linspace(PANS[0], max(PANS[1], PANS[0] + 26 * count), count + 1)
+
+
+def trip(seconds, count):
+    step = int(seconds // 12) % (2 * count)
+    if step < count:
+        return step, step + 1
+    source = 2 * count - step
+    return source, source - 1
+
+
+def trajectory(seconds, robot, pans=PANS):
     # Alternate directions so the cube never needs to jump back to the start.
-    source = int(seconds // 12) % 2
-    target = 1 - source
-    a, b = PANS[source], PANS[target]
+    source, target = trip(seconds, len(pans) - 1)
+    a, b = pans[source], pans[target]
     # Each row gives the end time, final pose, cube location and phase.
     # None means the cube moves with the hand. Keep it on the platform
     # throughout closing and opening so it only lifts after the fingers close.
@@ -130,41 +142,217 @@ class PickPlace(Node):
         self.chain = read_chain(self.declare_parameter('robot_description', '').value, self.robot)
         self.states = self.create_publisher(JointState, 'joint_states', 10)
         self.scene = self.create_publisher(MarkerArray, 'scene', 10)
+        self.set_targets(1)
+        self.manual = self.declare_parameter('mode', 'auto').value == 'manual'
+        self.controls = self.declare_parameter('controls', False).value
+        self.home = Panda.pose(0, True) if self.robot is Panda else np.zeros(6)
+        self.q = self.home.copy() if self.manual else trajectory(0, self.robot)[0]
+        self.paused = False
+        self.elapsed = 0.0
+        self.previous = self.get_clock().now()
+        self.phase = ''
+        self.panel = None
+        self.create_timer(1/30, self.tick)
+
+    def set_targets(self, count):
+        self.pans = station_angles(count)
         self.stations = [cube_center(self.robot, self.chain, self.robot.pose(p, False))
-                         for p in PANS]
+                         for p in self.pans]
         self.platforms = []
-        colors = [(0.05, 0.55, 0.65), (0.3, 0.7, 0.35)]
+        width = 0.15 if count >= 3 else 0.19
         for i, point in enumerate(self.stations):
             height = float(point[2] - self.robot.side / 2)
-            self.platforms.append(box(self.robot.base, i, [*point[:2], height/2],
-                                      (0.19, 0.19, height), colors[i]))
-        self.start = self.get_clock().now()
-        self.phase = ''
-        self.create_timer(1/30, self.tick)
+            platform = box(self.robot.base, i, [*point[:2], height/2],
+                           (width, width, height), (0.05, 0.55, 0.65))
+            self.platforms.append(platform)
+            label = box(self.robot.base, 10 + i, [*point[:2], height + 0.14],
+                        (0.0, 0.0, 0.05), (1.0, 1.0, 1.0))
+            label.type = Marker.TEXT_VIEW_FACING
+            label.text = str(i) if i else 'Start'
+            self.platforms.append(label)
+
+    def restart(self):
+        self.origin = self.q.copy()
+        self.elapsed = -2.0
+        self.previous = self.get_clock().now()
+        self.tick()
+
+    def toggle_stop(self):
+        self.paused = not self.paused
+        self.previous = self.get_clock().now()
+        self.tick()
+
+    def switch_mode(self):
+        self.manual = not self.manual
+        if not self.manual:
+            # Ease from the last slider pose to the start of a new trip.
+            self.restart()
+            return
+        self.previous = self.get_clock().now()
+        self.tick()
 
     def tick(self):
         now = self.get_clock().now()
-        q, station, phase = trajectory((now - self.start).nanoseconds / 1e9, self.robot)
+        if not self.paused and not self.manual:
+            self.elapsed += (now - self.previous).nanoseconds / 1e9
+        self.previous = now
+        if self.manual:
+            phase = 'Manual control'
+        elif self.elapsed < 0:
+            u = 1 + self.elapsed / 2
+            self.q = self.origin + (trajectory(0, self.robot)[0] - self.origin) * u*u*(3-2*u)
+            phase = 'Moving to start'
+        else:
+            self.q, station, phase = trajectory(self.elapsed, self.robot, self.pans)
+        if self.paused:
+            phase = 'Stopped · ' + phase
         if phase != self.phase:
             self.get_logger().info(phase)
             self.phase = phase
+        if self.panel:
+            self.panel.refresh()
+        q = self.q
         msg = JointState()
         msg.header.stamp = now.to_msg()
         msg.name, msg.position = self.robot.names, q.tolist()
         self.states.publish(msg)
+        if self.manual or self.elapsed < 0:
+            self.scene.publish(MarkerArray(markers=[Marker(action=Marker.DELETEALL)]))
+            return
 
         # A visual grasp switches the cube between the hand and a fixed platform.
         center = (cube_center(self.robot, self.chain, q) if station is None
                   else self.stations[station])
-        cube = box(self.robot.base, 2, center, (self.robot.side,)*3, (1.0, 0.42, 0.04))
+        _, target = trip(self.elapsed, len(self.pans) - 1)
+        for platform in self.platforms[::2]:
+            color = (0.3, 0.7, 0.35) if platform.id == target else (0.05, 0.55, 0.65)
+            platform.color.r, platform.color.g, platform.color.b = color
+        cube = box(self.robot.base, 20, center, (self.robot.side,)*3, (1.0, 0.42, 0.04))
         self.scene.publish(MarkerArray(markers=self.platforms + [cube]))
+
+
+def run_controls(node):
+    from PyQt5 import QtCore, QtWidgets as widgets
+
+    import signal
+
+    app = widgets.QApplication([])
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    xml = node.get_parameter('robot_description').value
+    limits = {j.get('name'): j.find('limit') for j in ET.fromstring(xml).findall('joint')}
+
+    class Panel(widgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle(f'{node.robot.__name__} · Arm controls')
+            self.setMinimumWidth(440)
+            layout = widgets.QVBoxLayout(self)
+            layout.setContentsMargins(18, 18, 18, 18)
+            layout.setSpacing(12)
+            self.mode = widgets.QLabel()
+            self.task = widgets.QLabel()
+            self.task.setStyleSheet('font-size: 21px; font-weight: bold')
+            layout.addWidget(self.mode)
+            layout.addWidget(self.task)
+            row = widgets.QHBoxLayout()
+            layout.addLayout(row)
+            self.stop = widgets.QPushButton()
+            self.switch = widgets.QPushButton()
+            for button, callback in [(self.stop, node.toggle_stop), (self.switch, node.switch_mode)]:
+                button.setMinimumHeight(38)
+                button.clicked.connect(callback)
+                row.addWidget(button)
+
+            targets = widgets.QHBoxLayout()
+            layout.addLayout(targets)
+            targets.addWidget(widgets.QLabel('Pick and place targets'))
+            self.count = widgets.QComboBox()
+            self.count.addItems([str(i) for i in range(1, 7)])
+            self.count.currentIndexChanged.connect(self.select_targets)
+            targets.addWidget(self.count)
+            self.progress = widgets.QLabel()
+            targets.addWidget(self.progress, 1, QtCore.Qt.AlignRight)
+            self.count.setToolTip('Changing the count restarts the automatic route.')
+
+            self.joints = widgets.QGroupBox('Joint positions')
+            grid = widgets.QGridLayout(self.joints)
+            layout.addWidget(self.joints)
+            self.rows = []
+            for i, name in enumerate(node.robot.names):
+                limit = limits[name]
+                slider = widgets.QSlider(QtCore.Qt.Horizontal)
+                slider.setRange(int(float(limit.get('lower')) * 10000),
+                                int(float(limit.get('upper')) * 10000))
+                slider.valueChanged.connect(lambda value, index=i: self.move(index, value))
+                readout = widgets.QLabel()
+                readout.setMinimumWidth(85)
+                grid.addWidget(widgets.QLabel(name), i, 0)
+                grid.addWidget(slider, i, 1)
+                grid.addWidget(readout, i, 2)
+                self.rows.append((slider, readout))
+            center = widgets.QPushButton('Center')
+            center.clicked.connect(self.center)
+            grid.addWidget(center, len(self.rows), 0, 1, 3)
+
+        def select_targets(self, index):
+            if index + 1 != len(node.pans) - 1:
+                node.set_targets(index + 1)
+                if not node.manual:
+                    node.restart()
+
+        def center(self):
+            node.q = node.home.copy()
+            self.refresh()
+
+        def move(self, index, value):
+            if node.manual and not node.paused:
+                node.q[index] = value / 10000
+                self.refresh()
+
+        def refresh(self):
+            mode = 'Manual' if node.manual else 'Automatic'
+            self.mode.setText(f'{mode}   /   Current task')
+            self.task.setText(node.phase)
+            self.count.setEnabled(not node.paused)
+            count = len(node.pans) - 1
+            if node.manual or node.elapsed < 0:
+                self.progress.setText('')
+            else:
+                source, target = trip(node.elapsed, count)
+                if target > source:
+                    self.progress.setText(f'Target {target} of {count}')
+                else:
+                    self.progress.setText(f'Return to {target or "Start"}')
+            self.stop.setText('Resume' if node.paused else 'Stop')
+            color = '#166854' if node.paused else '#b52635'
+            self.stop.setStyleSheet(f'background: {color}; color: white; font-weight: bold')
+            self.switch.setText('Switch to automatic' if node.manual else 'Switch to manual')
+            self.switch.setEnabled(not node.paused)
+            self.joints.setEnabled(node.manual and not node.paused)
+            for i, (slider, readout) in enumerate(self.rows):
+                slider.blockSignals(True)
+                slider.setValue(round(node.q[i] * 10000))
+                slider.blockSignals(False)
+                unit = 'm' if node.robot.names[i] == 'panda_finger_joint1' else 'rad'
+                readout.setText(f'{node.q[i]:.4f} {unit}')
+
+    node.panel = Panel()
+    node.tick()
+    node.panel.show()
+    timer = QtCore.QTimer()
+    timer.timeout.connect(lambda: rclpy.spin_once(node, timeout_sec=0) if rclpy.ok() else app.quit())
+    timer.start(8)
+    app.exec_()
 
 
 if __name__ == '__main__':
     rclpy.init()
     node = PickPlace()
     try:
-        rclpy.spin(node)
+        if node.controls:
+            run_controls(node)
+        else:
+            rclpy.spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:

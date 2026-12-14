@@ -8,7 +8,7 @@ import xacro
 from ament_index_python.packages import get_package_share_directory
 
 sys.path.insert(0, str(Path(__file__).parent / 'src/arm_demo/scripts'))
-from pick_place import PANS, Panda, UR5e, cube_center, read_chain, tool_frame, trajectory
+from pick_place import PANS, Panda, UR5e, cube_center, read_chain, tool_frame, trajectory, station_angles, trip
 
 
 def check(robot, xml):
@@ -48,6 +48,20 @@ def check(robot, xml):
 
     for t, i in [(2, 0), (3, 0), (10, 1), (11, 1), (14, 1), (15, 1), (22, 0), (23, 0)]:
         np.testing.assert_allclose(cube_center(robot, chain, trajectory(t, robot)[0]), stations[i])
+    for count in range(1, 7):
+        pans = station_angles(count)
+        points = [cube_center(robot, chain, robot.pose(p, False)) for p in pans]
+        assert len(set(pans)) == count + 1
+        route = list(range(count + 1)) + list(range(count - 1, -1, -1))
+        for step, (source, target) in enumerate(zip(route, route[1:])):
+            assert trip(step * 12, count) == (source, target)
+            for offset, index in [(3, source), (10, target)]:
+                q, _, _ = trajectory(step * 12 + offset, robot, pans)
+                np.testing.assert_allclose(cube_center(robot, chain, q), points[index])
+            for offset in range(12):
+                q, _, _ = trajectory(step * 12 + offset, robot, pans)
+                assert np.all((q >= lower) & (q <= upper))
+    print(f"PASS {robot.__name__}: 1–6 destinations and return routes")
     print(f'PASS {robot.__name__}: joint limits, round trip, pickup, release and cube continuity')
 
 

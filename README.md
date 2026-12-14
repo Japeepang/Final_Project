@@ -14,15 +14,17 @@ source setup_demo.bash
 ros2 launch arm_demo demo.launch.py model:=panda mode:=auto
 ```
 
-The arm makes a trip every 12 seconds. Watch the phase names in the terminal. The cube stays on the platform until the fingers finish closing. At the destination it stays in place as the fingers open. The arm then makes the return trip. Press **Ctrl+C** to stop.
+Choose **Pick and place targets** (1–6) in **Arm controls**. The arm takes one box from **Start** to each numbered platform in order, then retraces the route and repeats. Green marks the next destination. Changing the count restarts the automatic route.
 
-To control the arm yourself, run this in the same terminal after stopping the animation.
+The arm makes a trip every 12 seconds. The **Arm controls** window shows the current task, from Approach through Retreat. **Stop** freezes the simulation and locks the controls. **Resume** continues from that pose. The cube stays on the platform until the fingers finish closing. At the destination it stays in place as the fingers open. The arm then makes the return trip. Press **Ctrl+C** to stop.
+
+Choose **Switch to manual** to take over at the current pose. **Switch to automatic** moves the arm to its starting pose over two seconds and begins a new trip. To start directly in manual mode, use the following command.
 
 ```bash
 ros2 launch arm_demo demo.launch.py model:=panda mode:=manual
 ```
 
-1. In [Joint State Publisher](docs/panda-manual.png), scroll to the bottom for `panda_finger_joint1`. Move it from 0.040 to 0.000 and back. One slider moves both fingers.
+1. In **Arm controls**, find `panda_finger_joint1`. Move it from 0.040 to 0.000 and back. One slider moves both fingers.
 2. Move `panda_joint1` to turn the entire arm. Try `panda_joint4` to bend the elbow. Use **Center** to restore the starting pose.
 3. In RViz, enable **TF** and expand **TF → Tree**. Trace `panda_link0` through `panda_link1` to `panda_link8`, then `panda_hand`. The two branches from the hand end at `panda_leftfinger` and `panda_rightfinger`.
 4. Left-drag to orbit, middle-drag to pan and scroll to zoom in on the fingers. Disable TF for a cleaner view. The platforms and cube only appear in automatic mode.
@@ -60,7 +62,7 @@ Match each joint name to its position at the same index. In the first transform,
 - **0–30 seconds** — Introduce the [Panda description package](https://github.com/moveit/moveit_resources/tree/ros2/panda_description). The URDF describes links, joints and limits. RViz uses meshes to draw each link.
 - **30–90 seconds** — Demonstrate the elbow and finger sliders. Ask the audience why one slider moves two fingers. Show the two branches of the TF tree and explain the mimic joint.
 - **90–120 seconds** — Show a joint message. Explain that the GUI publishes positions on `/joint_states`. The robot state publisher combines these with the URDF to publish moving transforms on `/tf` and fixed transforms on `/tf_static`.
-- **120–165 seconds** — Stop manual mode and launch automatic mode. The Python node takes over the same topic at 30 Hz. It also publishes two platforms and a cube on `/scene`. Watch the claw close before lifting and open before retreating.
+- **120–165 seconds** — Click **Switch to automatic**. The same node continues publishing at 30 Hz. It also publishes the platforms and a cube on `/scene`. Watch the claw close before lifting and open before retreating.
 - **165–180 seconds** — Explain the limitation. RViz displays a scripted grasp. The code chooses when the cube follows the hand. There is no contact physics, gravity, collision checking or hardware control. A future experiment could use Gazebo to test whether friction keeps the cube in the gripper.
 
 ## Original UR5e demo
@@ -85,7 +87,7 @@ See the [manual view](docs/manual.png) and [automatic view](docs/auto.png). Use 
 
 ## Read the code
 
-1. [demo.launch.py](src/arm_demo/launch/demo.launch.py) loads the Panda URDF or expands the [UR5e Xacro template](https://github.com/UniversalRobots/Universal_Robots_ROS2_Description/tree/jazzy). It starts one joint publisher according to the selected mode.
+1. [demo.launch.py](src/arm_demo/launch/demo.launch.py) loads the Panda URDF or expands the [UR5e Xacro template](https://github.com/UniversalRobots/Universal_Robots_ROS2_Description/tree/jazzy). One publisher handles both modes. The control window follows the `rviz` setting by default. Use `controls:=true` to show it without RViz.
 2. In [pick_place.py](src/arm_demo/scripts/pick_place.py), each robot's `pose` defines joint targets. On the Panda, joint 6 keeps the fingers pointing down and joint 7 offsets the base rotation to align the fingers with the cube.
 3. `trajectory` interpolates between targets. For elapsed fraction u, the curve 3u² − 2u³ starts and ends with zero speed. The tool can follow a curved path even though the angles interpolate between known targets.
 4. `read_chain` and `tool_frame` compute forward kinematics from the same URDF. Each joint contributes a fixed offset and, for moving arm joints, a rotation.
